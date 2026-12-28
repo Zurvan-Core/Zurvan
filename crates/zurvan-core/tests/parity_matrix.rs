@@ -105,7 +105,7 @@ async fn phase1_xhttp_split_and_extra_config_parity() {
     };
     assert_eq!(mode.as_deref(), Some("packet-up"));
     assert_eq!(sc_max_each_post_bytes, Some(524_288));
-    assert_eq!(xmux.unwrap().max_concurrency, Some(8));
+    assert_eq!(xmux.unwrap().max_concurrency.unwrap().bounds(), (8, 8));
 
     let pad = AdaptivePaddingProfile::default();
     let (c_io, s_io) = tokio::io::duplex(64 * 1024);
@@ -268,7 +268,10 @@ fn phase4_srs_binary_ruleset_and_singbox_actions() {
         OutboundSettings::Tailscale { .. }
     ));
     assert_eq!(conv.config.route.rule_sets.len(), 1);
-    assert_eq!(conv.config.route.rule_sets[0].update_interval_secs, Some(86_400));
+    assert_eq!(
+        conv.config.route.rule_sets[0].update_interval_secs,
+        Some(86_400)
+    );
     assert_eq!(conv.config.route.rules[1].action, RuleAction::RejectDrop);
 }
 
@@ -290,7 +293,10 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
     let cmm = DiscoMessage::CallMeMaybe {
         my_endpoints: vec!["198.51.100.10:41641".parse().unwrap()],
     };
-    assert_eq!(decode_disco_message(&encode_disco_message(&cmm)).unwrap(), cmm);
+    assert_eq!(
+        decode_disco_message(&encode_disco_message(&cmm)).unwrap(),
+        cmm
+    );
 
     let ts_ob = TailscaleOutbound::new(TailscaleOutboundConfig {
         tag: "ts-client".to_owned(),
@@ -319,7 +325,10 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
             resolvers: vec!["100.100.100.100".parse().unwrap()],
         },
     });
-    assert_eq!(ts_ob.resolve_magic_dns("exit-node.tailnet.ts.net"), vec![peer_ip]);
+    assert_eq!(
+        ts_ob.resolve_magic_dns("exit-node.tailnet.ts.net"),
+        vec![peer_ip]
+    );
 
     let mut disco = DiscoEndpointTable::new();
     disco.record_pong(
@@ -350,5 +359,140 @@ async fn phase5_and_6_tailscale_server_client_derp_disco_magicdns() {
         assert_eq!(control_url.as_deref(), Some("https://65.109.191.197:8443"));
         assert_eq!(exit_node.as_deref(), Some("zurvan-hel1"));
         assert_eq!(hostname.as_deref(), Some("mybox"));
+    }
+}
+
+#[test]
+fn split_uri_preserves_both_endpoints() {
+    let uri = "vless://550e8400-e29b-41d4-a716-446655440000@192.0.2.1:443?security=tls&sni=up.test&type=xhttp&mode=stream-up&path=%2Fx&extra=%7B%22downloadSettings%22%3A%7B%22address%22%3A%22192.0.2.2%22%2C%22port%22%3A443%2C%22security%22%3A%22tls%22%2C%22tlsSettings%22%3A%7B%22serverName%22%3A%22down.test%22%7D%7D%7D";
+    let ob = parse_share_uri(uri).unwrap();
+    let exported = zurvan_config::share_uri::to_share_uri(&ob).unwrap();
+    let copy = parse_share_uri(&exported).unwrap();
+    let OutboundSettings::Vless {
+        transport:
+            Some(TransportConfig::Xhttp {
+                download_settings: Some(dl),
+                ..
+            }),
+        ..
+    } = copy.settings
+    else {
+        panic!()
+    };
+    assert_eq!(dl.server.as_deref(), Some("192.0.2.2"));
+    assert_eq!(dl.tls.unwrap().server_name.as_deref(), Some("down.test"));
+    assert!(parse_share_uri(&uri.replace("%3A443", "%3A70000")).is_err());
+}
+
+#[tokio::test]
+async fn split_separate_h2_connections_cross_flow_windows() {
+    use zurvan_transport::{XhttpConfig, XhttpSessionRegistry, xhttp::serve_h2};
+    for (mode, upload, download) in [
+        (XhttpMode::StreamUp, "up.test", "down.test"),
+        (XhttpMode::PacketUp, "up.test", "down.test"),
+        (XhttpMode::StreamUp, "fd00::1", "down.test"),
+        (XhttpMode::StreamUp, "[fd00::1]", "fd00::2"),
+        (XhttpMode::PacketUp, "fd00::1", "fd00::2"),
+    ] {
+        let reg = XhttpSessionRegistry::new(XhttpConfig::default());
+        let (up, a) = tokio::io::duplex(8192);
+        let (down, b) = tokio::io::duplex(8192);
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        for io in [a, b] {
+            let tx = tx.clone();
+            let reg = reg.clone();
+            tokio::spawn(async move {
+                let _ = serve_h2(io, "/test", reg, move |s| {
+                    tx.try_send(s).unwrap();
+                })
+                .await;
+            });
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            let mut client = XhttpH2Stream::connect_split_io(
+                up,
+                down,
+                upload,
+                "/test",
+                download,
+                "/test",
+                mode,
+                &AdaptivePaddingProfile::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            let mut server = rx.recv().await.unwrap();
+            let input = vec![42u8; 262_144];
+            let mut output = vec![0; input.len()];
+            let (a, b) = tokio::join!(client.write_all(&input), server.read_exact(&mut output));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(input, output);
+            let mut returned = vec![0; input.len()];
+            let (a, b) = tokio::join!(server.write_all(&output), client.read_exact(&mut returned));
+            a.unwrap();
+            b.unwrap();
+            assert_eq!(returned, input);
+            drop(server);
+            assert!(reg.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[test]
+fn paired_download_requires_authenticated_peer_and_no_local_users() {
+    let source = r#"
+[[inbounds]]
+tag = "edge"
+type = "vless"
+listen = "127.0.0.2"
+listen_port = 8443
+users = []
+[inbounds.tls]
+enabled = true
+certificate_path = "server.pem"
+key_path = "server.key"
+[inbounds.transport]
+type = "xhttp-pair"
+role = "download"
+path = "/split"
+token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+[inbounds.transport.peer]
+server = "127.0.0.1"
+server_port = 8443
+[inbounds.transport.peer.tls]
+enabled = true
+server_name = "example.test"
+[[outbounds]]
+tag = "direct"
+type = "direct"
+[route]
+final = "direct"
+"#;
+    let check = |s: &str| zurvan_config::load_from_str(s, Some(zurvan_config::ConfigFormat::Toml));
+    check(source).unwrap();
+    check(&source.replace(
+        "[inbounds.transport.peer]",
+        "[inbounds.transport.peer]\npath = \"/owner\"",
+    ))
+    .unwrap();
+    for invalid in [
+        source.replace(
+            "[inbounds.transport.peer]",
+            "[inbounds.transport.peer]\npath = \"/owner?bad\"",
+        ),
+        source.replace("enabled = true", "enabled = false"),
+        source.replace("server_name =", "insecure = true\nserver_name ="),
+        source.replace("download", "upload"),
+        source.replace("abcdef0123456789", "a"),
+        source.replace(
+            "users = []",
+            r#"users = [{name="a",uuid="2605de23-f780-43cf-b64b-df652de22fd4"}]"#,
+        ),
+    ] {
+        assert!(check(&invalid).is_err());
     }
 }

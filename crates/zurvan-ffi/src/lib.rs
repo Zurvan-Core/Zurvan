@@ -181,7 +181,10 @@ pub extern "C" fn zurvan_start_live(config_utf8: *const c_char, bind_sockets: c_
             0
         }
         Err(err) => {
-            emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine start failed: {err}"));
+            emit_ffi_log(
+                LOG_LEVEL_ERROR,
+                &format!("zurvan engine start failed: {err}"),
+            );
             -6
         }
     }
@@ -220,7 +223,10 @@ pub extern "C" fn zurvan_reload(config_utf8: *const c_char) -> c_int {
             0
         }
         Err(err) => {
-            emit_ffi_log(LOG_LEVEL_ERROR, &format!("zurvan engine reload failed: {err}"));
+            emit_ffi_log(
+                LOG_LEVEL_ERROR,
+                &format!("zurvan engine reload failed: {err}"),
+            );
             -7
         }
     }
@@ -465,7 +471,7 @@ final = "direct"
         let ver = unsafe { CStr::from_ptr(zurvan_version()) }
             .to_str()
             .unwrap();
-        assert_eq!(ver, "0.1.1");
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
 
         let raw_stats = zurvan_query_stats();
         assert!(!raw_stats.is_null());

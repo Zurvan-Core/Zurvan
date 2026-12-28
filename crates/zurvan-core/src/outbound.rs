@@ -115,6 +115,26 @@ impl CircuitBreaker {
     }
 }
 
+pub fn should_trip_circuit_breaker(err: &ZurvanError) -> bool {
+    match err {
+        ZurvanError::DestinationRejected(_)
+        | ZurvanError::Cancelled
+        | ZurvanError::Closed(_)
+        | ZurvanError::InvalidAddress(_)
+        | ZurvanError::LimitExceeded(_) => false,
+        ZurvanError::Protocol(message) => {
+            if message.starts_with("SOCKS5 UDP ASSOCIATE rejected") {
+                return false;
+            }
+            !matches!(
+                message.strip_prefix("SOCKS5 CONNECT failed with reply code "),
+                Some("0x02" | "0x03" | "0x04" | "0x05" | "0x06" | "0x07" | "0x08")
+            )
+        }
+        _ => true,
+    }
+}
+
 pub struct OutboundManager {
     outbounds: dashmap::DashMap<String, Arc<dyn Outbound>>,
     selectors: dashmap::DashMap<String, Arc<SelectorOutbound>>,
@@ -150,10 +170,8 @@ impl OutboundManager {
     pub fn register_shared(&self, outbound: Arc<dyn Outbound>, detour: Option<String>) {
         let tag = outbound.tag().to_owned();
         self.outbounds.insert(tag.clone(), outbound);
-        if tag != "direct" && tag != "block" {
-            self.breakers
-                .insert(tag.clone(), Arc::new(CircuitBreaker::new(self.breaker_cfg)));
-        }
+        self.breakers
+            .insert(tag.clone(), Arc::new(CircuitBreaker::new(self.breaker_cfg)));
         if let Some(next_hop) = detour {
             self.detours.insert(tag, next_hop);
         }
@@ -175,6 +193,10 @@ impl OutboundManager {
 
     pub fn get(&self, tag: &str) -> Option<Arc<dyn Outbound>> {
         self.outbounds.get(tag).map(|e| Arc::clone(e.value()))
+    }
+
+    pub(crate) fn disable_breaker(&self, tag: &str) {
+        self.breakers.remove(tag);
     }
 
     pub fn breaker(&self, tag: &str) -> Option<Arc<CircuitBreaker>> {
@@ -238,6 +260,24 @@ impl OutboundManager {
         }
     }
 
+    async fn dial_udp_members(
+        &self,
+        members: &[String],
+        meta: &SessionMeta,
+    ) -> Result<Box<dyn PacketConn>> {
+        let mut last = ZurvanError::Other("empty UDP group".into());
+        for tag in members {
+            let Some(ob) = self.get(tag) else {
+                continue;
+            };
+            match ob.dial_udp(meta).await {
+                Err(err) if should_trip_circuit_breaker(&err) => last = err,
+                result => return result,
+            }
+        }
+        Err(last)
+    }
+
     pub async fn dial_tcp_direct(
         &self,
         tag: &str,
@@ -264,27 +304,6 @@ impl OutboundManager {
                 Err(err)
             }
         }
-    }
-}
-
-/// Returns `true` only when an outbound dial error indicates the upstream proxy
-/// itself is unhealthy — never for unsupported UDP, client cancellations, or
-/// destination-side SOCKS5 CONNECT replies (host/network unreachable, refused, etc.).
-pub fn should_trip_circuit_breaker(err: &ZurvanError) -> bool {
-    match err {
-        ZurvanError::Cancelled | ZurvanError::Closed(_) => false,
-        ZurvanError::Protocol(msg) => {
-            if msg.contains("UDP ASSOCIATE rejected") {
-                return false;
-            }
-            for code in ["0x02", "0x03", "0x04", "0x05", "0x06", "0x07", "0x08"] {
-                if msg.contains("SOCKS5 CONNECT failed with reply code ") && msg.contains(code) {
-                    return false;
-                }
-            }
-            true
-        }
-        _ => true,
     }
 }
 
@@ -478,6 +497,7 @@ impl Outbound for FallbackOutbound {
             for member in &self.members {
                 match self.manager.dial_tcp_checked(member, meta).await {
                     Ok(stream) => return Ok(stream),
+                    Err(err) if !should_trip_circuit_breaker(&err) => return Err(err),
                     Err(err) => last_err = Some(err),
                 }
             }
@@ -494,16 +514,7 @@ impl Outbound for FallbackOutbound {
         &'a self,
         meta: &'a SessionMeta,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
-        Box::pin(async move {
-            let member = self.pick_member(Instant::now()).ok_or_else(|| {
-                ZurvanError::Other(format!("outbound '{}': empty fallback group", self.tag))
-            })?;
-            let ob = self
-                .manager
-                .get(member)
-                .ok_or_else(|| ZurvanError::Other(format!("outbound '{member}' not found")))?;
-            ob.dial_udp(meta).await
-        })
+        Box::pin(self.manager.dial_udp_members(&self.members, meta))
     }
 }
 
@@ -512,7 +523,7 @@ pub struct UrlTestOutbound {
     members: Vec<String>,
     tolerance_us: u64,
     active: ArcSwap<String>,
-    latencies: Mutex<HashMap<String, Option<u64>>>,
+    latencies: Mutex<HashMap<String, (Option<u64>, u8)>>,
     manager: Arc<OutboundManager>,
 }
 
@@ -560,23 +571,29 @@ impl UrlTestOutbound {
         let Ok(mut map) = self.latencies.lock() else {
             return;
         };
-        map.insert(
-            member.to_owned(),
-            rtt.map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX)),
-        );
+        let entry = map.entry(member.to_owned()).or_default();
+        entry.0 = rtt.map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX));
+        entry.1 = if rtt.is_some() {
+            entry.1.saturating_add(1)
+        } else {
+            0
+        };
 
         let best = self
             .members
             .iter()
-            .filter_map(|m| map.get(m).and_then(|v| v.map(|lat| (m, lat))))
+            .filter_map(|m| map.get(m).and_then(|v| v.0.map(|lat| (m, lat))))
             .min_by_key(|(_, lat)| *lat);
 
         if let Some((best_tag, best_lat)) = best {
             let current = self.active();
-            let current_lat = map.get(&current).copied().flatten();
+            let current_lat = map.get(&current).and_then(|v| v.0);
             let should_switch = match current_lat {
                 None => true,
-                Some(cur_lat) => best_lat.saturating_add(self.tolerance_us) < cur_lat,
+                Some(cur_lat) => {
+                    map.get(best_tag).is_some_and(|v| v.1 >= 2)
+                        && best_lat.saturating_add(self.tolerance_us) < cur_lat
+                }
             };
             if should_switch {
                 self.active.store(Arc::new(best_tag.clone()));
@@ -596,7 +613,29 @@ impl Outbound for UrlTestOutbound {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn ProxyStream>>> + Send + 'a>> {
         Box::pin(async move {
             let target = self.active();
-            self.manager.dial_tcp_checked(&target, meta).await
+            let original = match self.manager.dial_tcp_checked(&target, meta).await {
+                Err(err)
+                    if should_trip_circuit_breaker(&err)
+                        && self.manager.breaker(&target).is_some() =>
+                {
+                    err
+                }
+                other => return other,
+            };
+            for tag in &self.members {
+                if *tag == target || self.manager.breaker(tag).is_none() {
+                    continue;
+                }
+                match self.manager.dial_tcp_checked(tag, meta).await {
+                    Ok(stream) => {
+                        self.active.store(Arc::new(tag.clone()));
+                        return Ok(stream);
+                    }
+                    Err(err) if !should_trip_circuit_breaker(&err) => return Err(err),
+                    Err(_) => {}
+                }
+            }
+            Err(original)
         })
     }
 
@@ -604,14 +643,7 @@ impl Outbound for UrlTestOutbound {
         &'a self,
         meta: &'a SessionMeta,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
-        Box::pin(async move {
-            let target = self.active();
-            let ob = self
-                .manager
-                .get(&target)
-                .ok_or_else(|| ZurvanError::Other(format!("outbound '{target}' not found")))?;
-            ob.dial_udp(meta).await
-        })
+        Box::pin(self.manager.dial_udp_members(&self.members, meta))
     }
 }
 
@@ -657,10 +689,20 @@ impl LoadBalanceOutbound {
     }
 
     pub fn pick_member(&self, dest: &Address, now: Instant) -> Option<&str> {
+        self.pick_for_transport(dest, Some(now))
+    }
+
+    fn pick_for_transport(&self, dest: &Address, now: Option<Instant>) -> Option<&str> {
         let healthy: Vec<&String> = self
             .members
             .iter()
-            .filter(|m| self.manager.breaker(m).is_none_or(|b| b.allow_request(now)))
+            .filter(|m| {
+                now.is_none_or(|time| {
+                    self.manager
+                        .breaker(m)
+                        .is_none_or(|b| b.allow_request(time))
+                })
+            })
             .collect();
         let pool: Vec<&String> = if healthy.is_empty() {
             self.members.iter().collect()
@@ -675,6 +717,7 @@ impl LoadBalanceOutbound {
                 let idx = self.rr_counter.fetch_add(1, Ordering::Relaxed) % pool.len();
                 Some(pool[idx].as_str())
             }
+            LoadBalanceStrategy::LeastLatency if now.is_none() => pool.first().map(|m| m.as_str()),
             LoadBalanceStrategy::LeastLatency => pool
                 .iter()
                 .min_by_key(|m| {
@@ -723,7 +766,7 @@ impl Outbound for LoadBalanceOutbound {
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
         Box::pin(async move {
             let member = self
-                .pick_member(&meta.destination, Instant::now())
+                .pick_for_transport(&meta.destination, None)
                 .ok_or_else(|| {
                     ZurvanError::Other(format!("outbound '{}': empty load-balance group", self.tag))
                 })?;
@@ -870,7 +913,8 @@ impl NoResponseFallbackOutbound {
     }
 }
 
-type FallbackDialFut = Pin<Box<dyn std::future::Future<Output = std::io::Result<Box<dyn ProxyStream>>> + Send>>;
+type FallbackDialFut =
+    Pin<Box<dyn std::future::Future<Output = std::io::Result<Box<dyn ProxyStream>>> + Send>>;
 
 enum FallbackStreamState {
     Probing {
@@ -1076,8 +1120,12 @@ impl tokio::io::AsyncWrite for NoResponseFallbackStream {
     ) -> std::task::Poll<std::io::Result<()>> {
         match &mut self.state {
             FallbackStreamState::PrimaryConfirmed { primary }
-            | FallbackStreamState::Probing { primary, .. } => Pin::new(primary.as_mut()).poll_flush(cx),
-            FallbackStreamState::FallbackActive { fallback } => Pin::new(fallback.as_mut()).poll_flush(cx),
+            | FallbackStreamState::Probing { primary, .. } => {
+                Pin::new(primary.as_mut()).poll_flush(cx)
+            }
+            FallbackStreamState::FallbackActive { fallback } => {
+                Pin::new(fallback.as_mut()).poll_flush(cx)
+            }
             FallbackStreamState::Switching { fut } => match fut.as_mut().poll(cx) {
                 std::task::Poll::Ready(Ok(fallback)) => {
                     self.state = FallbackStreamState::FallbackActive { fallback };
@@ -1214,6 +1262,24 @@ impl Outbound for FinalmaskOutbound {
         meta: &'a SessionMeta,
     ) -> Pin<Box<dyn std::future::Future<Output = Result<Box<dyn PacketConn>>> + Send + 'a>> {
         self.inner.dial_udp(meta)
+    }
+}
+
+#[cfg(test)]
+mod resilience {
+    use super::*;
+    #[test]
+    fn only_proxy_errors_trip() {
+        for code in 2..=8 {
+            assert!(!should_trip_circuit_breaker(
+                &ZurvanError::DestinationRejected(code)
+            ));
+        }
+        assert!(!should_trip_circuit_breaker(&ZurvanError::Cancelled));
+        assert!(!should_trip_circuit_breaker(&ZurvanError::Closed("client")));
+        assert!(should_trip_circuit_breaker(&ZurvanError::Io(
+            std::io::ErrorKind::ConnectionRefused.into()
+        )));
     }
 }
 

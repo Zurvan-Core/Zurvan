@@ -14,6 +14,24 @@ use tokio_tungstenite::tungstenite::handshake::server::{
     Request as WsServerRequest, Response as WsServerResponse,
 };
 use zurvan_common::{ProxyStream, Result, ZurvanError};
+use zurvan_crypto::SecretKey;
+
+fn worker_authorized(req: &WsServerRequest, path: &str, key: &SecretKey<64>) -> bool {
+    if req.uri().path() != path
+        || req.uri().query().is_some()
+        || req.headers().contains_key("sec-websocket-protocol")
+    {
+        return false;
+    }
+    let mut tokens = req.headers().get_all("x-didvan-worker").iter();
+    let Some(token) = tokens.next() else {
+        return false;
+    };
+    let Ok(bytes) = token.as_bytes().try_into() else {
+        return false;
+    };
+    tokens.next().is_none() && key.ct_eq(&SecretKey::new(bytes))
+}
 
 #[derive(Debug, Clone)]
 pub struct WsConfig {
@@ -104,6 +122,23 @@ impl<S: ProxyStream> WsStream<S> {
     }
 
     pub async fn accept(stream: S, config: &WsConfig) -> Result<Self> {
+        Self::accept_inner(stream, config, None).await
+    }
+
+    pub async fn accept_worker(stream: S, path: &str, key: &SecretKey<64>) -> Result<Self> {
+        let config = WsConfig {
+            path: path.to_owned(),
+            max_early_data: 0,
+            ..WsConfig::default()
+        };
+        Self::accept_inner(stream, &config, Some(key)).await
+    }
+
+    async fn accept_inner(
+        stream: S,
+        config: &WsConfig,
+        key: Option<&SecretKey<64>>,
+    ) -> Result<Self> {
         let mut extracted_early = Bytes::new();
         let header_name = config.early_data_header.clone();
         let max_ed = config.max_early_data;
@@ -111,6 +146,13 @@ impl<S: ProxyStream> WsStream<S> {
         let ws = tokio_tungstenite::accept_hdr_async(
             stream,
             |req: &WsServerRequest, mut resp: WsServerResponse| {
+                if let Some(key) = key
+                    && !worker_authorized(req, &config.path, key)
+                {
+                    let mut denied = http::Response::new(None);
+                    *denied.status_mut() = http::StatusCode::FORBIDDEN;
+                    return Err(denied);
+                }
                 if max_ed > 0
                     && let Some(val) = req.headers().get(&header_name)
                     && let Ok(s) = val.to_str()
@@ -210,3 +252,96 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WsStream<S> {
 }
 
 impl<S: ProxyStream> ProxyStream for WsStream<S> {}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wss_relay_drains_small_and_backpressured_writes()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_util::sync::CancellationToken;
+        use zurvan_common::{RelayConfig, TrafficCounters, copy_bidirectional_pooled};
+        use zurvan_tls::{
+            SniCertResolver, TlsClient, TlsClientOptions, TlsServer, TlsServerOptions,
+            generate_self_signed_pem, load_certified_key_from_pem,
+        };
+
+        let (cert, key) = generate_self_signed_pem(vec!["localhost".to_owned()])?;
+        let resolver = SniCertResolver::new(
+            Some(load_certified_key_from_pem(&cert, &key)?),
+            std::collections::HashMap::new(),
+        );
+        let client = TlsClient::new(TlsClientOptions {
+            custom_ca_pem: Some(cert),
+            alpn: vec![b"http/1.1".to_vec()],
+            ..TlsClientOptions::default()
+        })?;
+        let server = TlsServer::new(resolver, TlsServerOptions::default())?;
+        let (a, b) = tokio::io::duplex(4096);
+        let (mut user, mut inbound) = tokio::io::duplex(1024);
+        let config = WsConfig::default();
+        let stats = TrafficCounters::new();
+        let token = CancellationToken::new();
+        let relay = async {
+            let tls = client.connect(a, "localhost").await?;
+            let mut outbound = WsStream::connect_wss(tls, &config, &[]).await?;
+            copy_bidirectional_pooled(
+                &mut inbound,
+                &mut outbound,
+                &stats,
+                &token,
+                RelayConfig::default(),
+            )
+            .await
+        };
+        let peer = async {
+            let mut ws = WsStream::accept(server.accept(b).await?, &config).await?;
+            assert_eq!(ws.read_u8().await?, 42);
+            ws.write_u8(9).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            let mut body = vec![0; 131_072];
+            ws.read_exact(&mut body).await?;
+            assert!(body.iter().all(|b| *b == 47));
+            ws.write_u8(10).await?;
+            assert_eq!(ws.read(&mut [0]).await?, 0);
+            ws.flush().await?;
+            Ok::<_, ZurvanError>(())
+        };
+        let caller = async {
+            user.write_u8(42).await?;
+            assert_eq!(user.read_u8().await?, 9);
+            user.write_all(&vec![47; 131_072]).await?;
+            assert_eq!(user.read_u8().await?, 10);
+            user.shutdown().await?;
+            assert_eq!(user.read(&mut [0]).await?, 0);
+            Ok::<_, ZurvanError>(())
+        };
+        let exchange = Box::pin(async { tokio::try_join!(relay, peer, caller) });
+        let (report, (), ()) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), exchange).await??;
+        assert_eq!((report.a_to_b, report.b_to_a), (131_073, 2));
+        let snapshot = stats.snapshot();
+        assert_eq!((snapshot.bytes_up, snapshot.bytes_down), (131_073, 2));
+        Ok(())
+    }
+
+    #[test]
+    fn require_one_correct_credential() -> Result<()> {
+        let key = SecretKey::new([b'a'; 64]);
+        let mut req = Request::builder()
+            .uri("/service")
+            .body(())
+            .map_err(|error| ZurvanError::Protocol(error.to_string()))?;
+        assert!(!worker_authorized(&req, "/service", &key));
+        let header = http::HeaderValue::from_bytes(key.as_bytes())
+            .map_err(|error| ZurvanError::Protocol(error.to_string()))?;
+        req.headers_mut().insert("x-didvan-worker", header.clone());
+        assert!(worker_authorized(&req, "/service", &key));
+        assert!(!worker_authorized(&req, "/second", &key));
+        req.headers_mut().append("x-didvan-worker", header);
+        assert!(!worker_authorized(&req, "/service", &key));
+        Ok(())
+    }
+}
