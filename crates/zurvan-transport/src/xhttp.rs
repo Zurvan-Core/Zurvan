@@ -755,7 +755,11 @@ fn generate_session_uuid() -> String {
 pub async fn h2_client_handshake<S: zurvan_common::ProxyStream>(
     io: S,
 ) -> Result<h2::client::SendRequest<Bytes>> {
-    let (client, conn) = h2::client::handshake(io)
+    const STREAM_WINDOW: u32 = 256 * 1024;
+    let (client, conn) = h2::client::Builder::new()
+        .initial_window_size(STREAM_WINDOW)
+        .initial_connection_window_size(4 * STREAM_WINDOW)
+        .handshake(io)
         .await
         .map_err(|err| ZurvanError::Protocol(format!("xhttp h2 handshake: {err}")))?;
     tokio::spawn(async move {
@@ -1497,5 +1501,50 @@ fn spawn_xhttp_post_handler(
                 seq_local += 1;
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod flow_control_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn concurrent_downloads_can_fill_their_windows_before_capacity_is_returned() {
+        const SIZE: usize = 256 * 1024;
+        let (client, server) = tokio::io::duplex(16 * 1024);
+        let peer = tokio::spawn(async move {
+            let mut connection = h2::server::handshake(server).await.unwrap();
+            while let Some(Ok((_, mut respond))) = connection.accept().await {
+                let mut stream = respond
+                    .send_response(http::Response::new(()), false)
+                    .unwrap();
+                stream.send_data(Bytes::from(vec![42; SIZE]), true).unwrap();
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = h2_client_handshake(client).await.unwrap();
+            let mut bodies = Vec::new();
+            for _ in 0..4 {
+                client = client.ready().await.unwrap();
+                let request = http::Request::get("https://peer.test/file")
+                    .body(())
+                    .unwrap();
+                let (response, _) = client.send_request(request, true).unwrap();
+                bodies.push(response.await.unwrap().into_body());
+            }
+            for body in &mut bodies {
+                let mut received = 0;
+                while let Some(chunk) = body.data().await {
+                    received += chunk.unwrap().len();
+                }
+                assert_eq!(received, SIZE);
+            }
+            for body in &mut bodies {
+                body.flow_control().release_capacity(SIZE).unwrap();
+            }
+        })
+        .await
+        .expect("one slow reader should not stall other downloads");
+        peer.abort();
     }
 }
