@@ -9,15 +9,19 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/ZethRise/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.1-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
+  <a href="https://github.com/Zurvan-Core/Zurvan"><img src="https://img.shields.io/badge/version-v0.1.1-e17055?style=for-the-badge&logo=rust" alt="Version v0.1.1"></a>
   <a href="#cross-platform-support"><img src="https://img.shields.io/badge/platforms-Linux%20%7C%20Windows%20%7C%20macOS%20%7C%20Android-2d3436?style=for-the-badge" alt="Supported Platforms: Linux, Windows, macOS, Android"></a>
-  <a href="https://github.com/ZethRise/Zurvan/releases"><img src="https://img.shields.io/github/downloads/ZethRise/Zurvan/total?style=for-the-badge&color=00b894" alt="Downloads"></a>
-  <a href="https://github.com/ZethRise/Zurvan/stargazers"><img src="https://img.shields.io/github/stars/ZethRise/Zurvan?style=for-the-badge&color=0984e3" alt="GitHub Stars"></a>
+  <a href="https://github.com/Zurvan-Core/Zurvan/releases"><img src="https://img.shields.io/github/downloads/Zurvan-Core/Zurvan/total?style=for-the-badge&color=00b894" alt="Downloads"></a>
+  <a href="https://github.com/Zurvan-Core/Zurvan/stargazers"><img src="https://img.shields.io/github/stars/Zurvan-Core/Zurvan?style=for-the-badge&color=0984e3" alt="GitHub Stars"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-6c5ce7?style=for-the-badge" alt="AGPL-3.0 License"></a>
 </p>
 
 > [!WARNING]
 > **v0.1.1** — Zurvan is a proxy core engineered from scratch in Rust, it's STILL in development and may not be stable yet. the project is formed and built with AI Agents help.
+
+## Managed fleet preview
+
+The optional Linux build pairs Zurvan with [Didvan](https://github.com/Zurvan-Core/Didvan). It includes a persistent usage ledger, scoped user grants, an isolated REALITY worker, dual-stack UDP handling and [independent XHTTP paths](docs/transports-tls.md#split-xhttp-over-http2). See [build and upgrade notes](RELEASE.md), [capacity measurements](docs/capacity.md) and the [Persian guide](README-fa.md).
 
 ## What Zurvan does
 
