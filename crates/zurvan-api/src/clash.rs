@@ -286,6 +286,14 @@ async fn handle_connection(
                 json!({ "error": err.to_string() }).to_string(),
             ),
         },
+        ("GET", "/api/v1/stats/snapshot") => match cp.traffic_snapshot() {
+            Some(data) => ("200 OK", "application/json", data.to_string()),
+            None => (
+                "503 Service Unavailable",
+                "application/json",
+                r#"{"error":"engine unavailable"}"#.to_owned(),
+            ),
+        },
         ("GET", "/api/v1/stats/users") => (
             "200 OK",
             "application/json",
@@ -298,10 +306,31 @@ async fn handle_connection(
             serde_json::to_string(&cp.query_inbound_stats(reset_flag))
                 .unwrap_or_else(|_| "[]".to_owned()),
         ),
-        ("POST", "/api/v1/reload") => {
+        ("POST", "/api/v1/managed") => {
+            match serde_json::from_str::<zurvan_core::meter::Policy>(body) {
+                Ok(doc) => match cp.managed(doc).await {
+                    Ok(()) => (
+                        "200 OK",
+                        "application/json",
+                        json!({"generation":cp.health().generation}).to_string(),
+                    ),
+                    Err(err) => (
+                        "409 Conflict",
+                        "application/json",
+                        json!({"error":err.to_string()}).to_string(),
+                    ),
+                },
+                Err(_) => (
+                    "400 Bad Request",
+                    "application/json",
+                    json!({"error":"invalid policy"}).to_string(),
+                ),
+            }
+        }
+        ("POST", "/api/v1/reload" | "/api/v1/reconcile") => {
             let format = detect_config_format(req_content_type);
             match zurvan_config::load_from_str(body, format) {
-                Ok(cfg) => match cp.trigger_reload(cfg).await {
+                Ok(cfg) => match cp.apply_config(cfg, path == "/api/v1/reconcile").await {
                     Ok(()) => (
                         "200 OK",
                         "application/json",
@@ -477,7 +506,10 @@ async fn handle_connection(
 }
 
 fn is_supported_ws_path(path: &str) -> bool {
-    matches!(path, "/ws/traffic" | "/traffic" | "/ws/connections" | "/connections")
+    matches!(
+        path,
+        "/ws/traffic" | "/traffic" | "/ws/connections" | "/connections"
+    )
 }
 
 fn extract_auth_header(headers: &str) -> Option<&str> {

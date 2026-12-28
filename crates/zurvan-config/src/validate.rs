@@ -102,8 +102,58 @@ fn validate_inbound_settings(
     issues: &mut Vec<ValidationIssue>,
 ) {
     match settings {
-        InboundSettings::Vless { users, tls, .. } => {
-            validate_non_empty_users(prefix, "VLESS", users.len(), issues);
+        InboundSettings::Vless {
+            users,
+            tls,
+            transport,
+            ..
+        } => {
+            if let Some(crate::TransportConfig::XhttpPair {
+                path,
+                role,
+                token,
+                peer,
+            }) = transport
+            {
+                let valid_path = |s: &str| {
+                    s.starts_with('/')
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"/_-.".contains(&b))
+                };
+                let allowed = match (role.as_str(), peer.as_deref()) {
+                    ("upload", None) => true,
+                    ("download", Some(peer)) => {
+                        validate_opt_tls_client(prefix, Some(&peer.tls), issues);
+                        users.is_empty()
+                            && peer
+                                .server
+                                .parse::<IpAddr>()
+                                .is_ok_and(|ip| !ip.is_multicast() && !ip.is_unspecified())
+                            && peer.server_port > 0
+                            && peer.path.as_deref().is_none_or(valid_path)
+                            && peer.tls.enabled
+                            && !peer.tls.insecure
+                            && peer.tls.server_name.as_deref().is_some_and(|s| {
+                                !s.is_empty()
+                                    && s.bytes()
+                                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
+                            })
+                    }
+                    _ => false,
+                };
+                if !allowed
+                    || !tls.as_ref().is_some_and(|t| t.enabled)
+                    || !valid_path(path)
+                    || token.len() != 64
+                    || !token.expose().bytes().all(|c| c.is_ascii_hexdigit())
+                    || token.expose().bytes().all(|c| c == b'0')
+                {
+                    issues.push(ValidationIssue::new(
+                        format!("{prefix}.transport"),
+                        "invalid XHTTP pair role, credentials or protected endpoint",
+                    ));
+                }
+            }
             for (u_idx, user) in users.iter().enumerate() {
                 validate_uuid(
                     &format!("{prefix}.users[{u_idx}].uuid"),
@@ -267,7 +317,12 @@ fn validate_inbound_settings(
             password,
             mtu,
         } => {
-            validate_non_empty(format!("{prefix}.username"), username, "Mieru username", issues);
+            validate_non_empty(
+                format!("{prefix}.username"),
+                username,
+                "Mieru username",
+                issues,
+            );
             validate_non_empty_secret(prefix, "password", password, "Mieru password", issues);
             if *mtu < 576 {
                 issues.push(ValidationIssue::new(
@@ -569,6 +624,43 @@ fn validate_outbound_settings(
     settings: &OutboundSettings,
     issues: &mut Vec<ValidationIssue>,
 ) {
+    if let OutboundSettings::Vless {
+        server_port,
+        tls,
+        flow,
+        transport:
+            Some(crate::schema::TransportConfig::Xhttp {
+                download_settings: Some(dl),
+                mode,
+                ..
+            }),
+        ..
+    } = settings
+    {
+        let key = format!("{prefix}.transport.download_settings");
+        validate_remote_endpoint(
+            &key,
+            dl.server.as_deref().unwrap_or_default(),
+            dl.server_port.unwrap_or(*server_port),
+            issues,
+        );
+        validate_opt_tls_client(&key, dl.tls.as_ref(), issues);
+        if !matches!(
+            mode.as_deref(),
+            None | Some("auto" | "stream-up" | "packet-up")
+        ) || flow
+            .as_deref()
+            .is_some_and(|v| !v.is_empty() && v != "none")
+            || dl.tls.as_ref().is_some_and(|t| {
+                t.insecure || (!t.enabled && tls.as_ref().is_some_and(|up| up.enabled))
+            })
+        {
+            issues.push(ValidationIssue::new(
+                key,
+                "invalid XHTTP split mode, flow or download security",
+            ));
+        }
+    }
     match settings {
         OutboundSettings::Vless {
             server,
@@ -963,9 +1055,7 @@ fn validate_route_rule(
         if !is_valid_port_range(range) {
             issues.push(ValidationIssue::new(
                 format!("{prefix}.port_range[{p_idx}]"),
-                format!(
-                    "invalid port_range '{range}' (expected 'start:end' with start <= end)"
-                ),
+                format!("invalid port_range '{range}' (expected 'start:end' with start <= end)"),
             ));
         }
     }
@@ -1139,7 +1229,12 @@ fn validate_reverse(config: &Config, issues: &mut Vec<ValidationIssue>) {
                 format!("duplicate reverse bridge tag '{}'", b.tag),
             ));
         }
-        validate_non_empty(format!("{prefix}.domain"), &b.domain, "reverse bridge domain", issues);
+        validate_non_empty(
+            format!("{prefix}.domain"),
+            &b.domain,
+            "reverse bridge domain",
+            issues,
+        );
     }
     let mut portal_tags = HashSet::new();
     for (idx, p) in reverse.portals.iter().enumerate() {
@@ -1155,7 +1250,12 @@ fn validate_reverse(config: &Config, issues: &mut Vec<ValidationIssue>) {
                 format!("duplicate reverse portal tag '{}'", p.tag),
             ));
         }
-        validate_non_empty(format!("{prefix}.domain"), &p.domain, "reverse portal domain", issues);
+        validate_non_empty(
+            format!("{prefix}.domain"),
+            &p.domain,
+            "reverse portal domain",
+            issues,
+        );
     }
 }
 

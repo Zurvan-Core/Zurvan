@@ -18,7 +18,7 @@ Thank you for contributing to **Zurvan**. Every bug report, interoperability fix
 ### Building & Testing Locally
 
 ```bash
-git clone https://github.com/ZethRise/Zurvan.git
+git clone https://github.com/Zurvan-Core/Zurvan.git
 cd Zurvan
 
 cargo build --workspace

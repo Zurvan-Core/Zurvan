@@ -1,24 +1,23 @@
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
-use tokio::sync::Mutex;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{
-    Address, BoxFuture, BoxedPacketConn, BoxedStream, Outbound, PacketConn, ProxyStream, Result,
-    SessionMeta, ZurvanError,
+    BoxFuture, BoxedPacketConn, BoxedStream, Outbound, ProxyStream, Result, SessionMeta,
+    ZurvanError,
 };
 use zurvan_tls::{
     BrowserProfile, RealityClient, RealityClientConfig, TlsDirectBypass, UtlsClient,
     UtlsClientOptions, parse_short_id_hex,
 };
 use zurvan_transport::{
-    AdaptivePaddingProfile, GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig,
-    TcpHttpHeaderStream, WsConfig, WsStream, XhttpH2Stream, XhttpMode, httpupgrade_connect,
+    GrpcH2Stream, HttpUpgradeConfig, TcpHttpHeaderConfig, TcpHttpHeaderStream, WsConfig, WsStream,
+    XhttpMode, httpupgrade_connect,
+    xhttp::{XhttpLeg, XhttpOptions},
 };
 
 use crate::vless::codec::{
@@ -31,11 +30,13 @@ use crate::vless::xray_enc::{XrayVlessEncConfig, XrayVlessEncStream};
 pub enum VlessSecurity {
     None,
     Tls {
+        fingerprint: BrowserProfile,
         server_name: String,
         alpn: Vec<String>,
         insecure: bool,
     },
     Reality {
+        fingerprint: BrowserProfile,
         server_name: String,
         public_key_b64: String,
         short_id_hex: String,
@@ -81,8 +82,12 @@ pub struct VlessOutboundConfig {
     pub connect_timeout: Duration,
 }
 
+#[derive(Clone)]
 pub struct VlessOutbound {
+    xhttp: XhttpOptions,
     config: VlessOutboundConfig,
+    download: Option<Box<Self>>,
+    max_post: Option<usize>,
     utls_client: Option<UtlsClient>,
     reality_client: Option<RealityClient>,
     xray_enc: Option<XrayVlessEncConfig>,
@@ -105,7 +110,12 @@ impl VlessOutbound {
 
         match &config.security {
             VlessSecurity::None => {}
-            VlessSecurity::Tls { alpn, insecure, .. } => {
+            VlessSecurity::Tls {
+                alpn,
+                insecure,
+                fingerprint,
+                ..
+            } => {
                 let opts = match &config.transport {
                     VlessTransport::Ws { .. }
                     | VlessTransport::TcpHttp { .. }
@@ -139,12 +149,19 @@ impl VlessOutbound {
                         }
                     }
                 };
-                utls_client = Some(UtlsClient::new(opts).with_insecure(*insecure));
+                let mut client = UtlsClient::new(opts)
+                    .with_fingerprint(*fingerprint)
+                    .with_insecure(*insecure);
+                if let Some(file) = std::env::var_os("ZURVAN_EXTRA_CA_FILE") {
+                    client = client.with_custom_ca_pem(std::fs::read(file)?);
+                }
+                utls_client = Some(client);
             }
             VlessSecurity::Reality {
                 server_name,
                 public_key_b64,
                 short_id_hex,
+                fingerprint,
             } => {
                 let decoded = URL_SAFE_NO_PAD
                     .decode(public_key_b64.trim())
@@ -165,7 +182,7 @@ impl VlessOutbound {
                     server_name: server_name.clone(),
                     public_key: server_public_key,
                     short_id,
-                    fingerprint: BrowserProfile::ChromeLatest,
+                    fingerprint: *fingerprint,
                     handshake_timeout: Duration::from_secs(10),
                 }));
             }
@@ -178,6 +195,9 @@ impl VlessOutbound {
 
         Ok(Self {
             config,
+            download: None,
+            xhttp: XhttpOptions::default(),
+            max_post: None,
             utls_client,
             reality_client,
             xray_enc,
@@ -186,23 +206,79 @@ impl VlessOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
+        if let Some(download) = self.download.as_mut() {
+            download.dialer = Some(dialer.clone());
+        }
         self.dialer = Some(dialer);
         self
     }
 
-    async fn dial_transport_inner(
+    pub fn with_xhttp(
+        mut self,
+        download: Option<VlessOutboundConfig>,
+        max_post: Option<usize>,
+    ) -> Result<Self> {
+        self.max_post = max_post;
+        self.download = download.map(Self::new).transpose()?.map(Box::new);
+        Ok(self)
+    }
+
+    #[must_use]
+    pub fn with_xhttp_options(
+        mut self,
+        upload: XhttpOptions,
+        download: Option<XhttpOptions>,
+    ) -> Self {
+        self.xhttp = upload;
+        if let (Some(endpoint), Some(options)) = (&mut self.download, download) {
+            endpoint.xhttp = options;
+        }
+        self
+    }
+
+    async fn xhttp_leg(&self) -> Result<XhttpLeg> {
+        let VlessTransport::Xhttp { path, host, .. } = &self.config.transport else {
+            return Err(ZurvanError::Protocol("invalid XHTTP leg".into()));
+        };
+        let fallback = match &self.config.security {
+            VlessSecurity::Tls { server_name, .. } | VlessSecurity::Reality { server_name, .. }
+                if !server_name.is_empty() =>
+            {
+                server_name
+            }
+            _ => &self.config.server,
+        };
+        let host = host
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(fallback);
+        let endpoint = std::sync::Arc::new(self.clone());
+        XhttpLeg::dial(
+            host,
+            path,
+            &self.xhttp,
+            std::sync::Arc::new(move || {
+                let endpoint = endpoint.clone();
+                Box::pin(async move { Ok(endpoint.connect_endpoint().await?.0) })
+            }),
+        )
+        .await
+    }
+
+    async fn connect_xhttp(&self, mode: XhttpMode) -> Result<BoxedStream> {
+        let (upload, download) = tokio::try_join!(self.xhttp_leg(), async {
+            match &self.download {
+                Some(dl) => Ok(Some(dl.xhttp_leg().await?)),
+                None => Ok(None),
+            }
+        })?;
+        upload.connect(download, mode, self.max_post).await
+    }
+
+    pub(super) async fn connect_endpoint(
         &self,
-    ) -> Result<(
-        BoxedStream,
-        Option<TlsDirectBypass>,
-        Duration,
-        Duration,
-        Duration,
-    )> {
+    ) -> Result<(BoxedStream, Option<TlsDirectBypass>, Duration)> {
         let timing_on = tracing::enabled!(tracing::Level::DEBUG);
         let t0 = timing_on.then(std::time::Instant::now);
         let tcp = crate::dial_tcp_or_detour(
@@ -220,71 +296,101 @@ impl VlessOutbound {
             tcp
         };
 
-        let (secured, tls_bypass): (BoxedStream, Option<TlsDirectBypass>) = match &self.config.security
-        {
-            VlessSecurity::None => (base_io, None),
-            VlessSecurity::Tls { server_name, .. } => {
-                let client = self
-                    .utls_client
-                    .as_ref()
-                    .ok_or_else(|| ZurvanError::Other("missing uTLS client".to_owned()))?;
-                let sni = if server_name.is_empty() {
-                    self.config.server.as_str()
-                } else {
-                    server_name.as_str()
-                };
-                let utls_stream = client.connect(base_io, sni).await?;
-                let bypass = utls_stream.direct_bypass();
-                (Box::new(utls_stream), Some(bypass))
-            }
-            VlessSecurity::Reality { .. } => {
-                let client = self
-                    .reality_client
-                    .as_ref()
-                    .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
-                let (stream, bypass) = client.connect_with_bypass(base_io).await?;
-                (stream, Some(bypass))
-            }
-        };
-        let t_tls = t0.map_or(Duration::ZERO, |t| t.elapsed());
+        let (secured, tls_bypass): (BoxedStream, Option<TlsDirectBypass>) =
+            match &self.config.security {
+                VlessSecurity::None => (base_io, None),
+                VlessSecurity::Tls { server_name, .. } => {
+                    let client = self
+                        .utls_client
+                        .as_ref()
+                        .ok_or_else(|| ZurvanError::Other("missing uTLS client".to_owned()))?;
+                    let sni = if server_name.is_empty() {
+                        self.config.server.as_str()
+                    } else {
+                        server_name.as_str()
+                    };
+                    let utls_stream = client.connect(base_io, sni).await?;
+                    let bypass = utls_stream.direct_bypass();
+                    (Box::new(utls_stream), Some(bypass))
+                }
+                VlessSecurity::Reality { .. } => {
+                    let client = self
+                        .reality_client
+                        .as_ref()
+                        .ok_or_else(|| ZurvanError::Other("missing REALITY client".to_owned()))?;
+                    let (stream, bypass) = client.connect_with_bypass(base_io).await?;
+                    (stream, Some(bypass))
+                }
+            };
+        Ok((secured, tls_bypass, t_tcp))
+    }
 
-        let transport_stream: BoxedStream = match &self.config.transport {
-            VlessTransport::Raw => secured,
-            VlessTransport::Ws { path, host } => {
-                let ws_cfg = WsConfig {
-                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
-                    path: path.clone(),
-                    use_tls: !matches!(self.config.security, VlessSecurity::None),
-                    ..WsConfig::default()
+    async fn dial_transport_inner(
+        &self,
+    ) -> Result<(
+        BoxedStream,
+        Option<TlsDirectBypass>,
+        Duration,
+        Duration,
+        Duration,
+    )> {
+        let t0 = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+        let (transport_stream, tls_bypass, t_tcp, t_tls) =
+            if let VlessTransport::Xhttp { mode, .. } = &self.config.transport {
+                let stream = tokio::time::timeout(
+                    self.config.connect_timeout,
+                    self.connect_xhttp(XhttpMode::parse(mode.as_deref())),
+                )
+                .await
+                .map_err(|_| ZurvanError::Timeout {
+                    operation: "XHTTP handshake",
+                    duration: self.config.connect_timeout,
+                })??;
+                (
+                    stream,
+                    None,
+                    Duration::ZERO,
+                    t0.map_or(Duration::ZERO, |t| t.elapsed()),
+                )
+            } else {
+                let (secured, tls_bypass, t_tcp) = self.connect_endpoint().await?;
+                let t_tls = t0.map_or(Duration::ZERO, |t| t.elapsed());
+                let stream: BoxedStream = match &self.config.transport {
+                    VlessTransport::Raw => secured,
+                    VlessTransport::Ws { path, host } => {
+                        let ws_cfg = WsConfig {
+                            host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                            path: path.clone(),
+                            use_tls: !matches!(self.config.security, VlessSecurity::None),
+                            ..WsConfig::default()
+                        };
+                        Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
+                    }
+                    VlessTransport::TcpHttp { path, host } => {
+                        let cfg = TcpHttpHeaderConfig {
+                            host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                            path: path.clone(),
+                        };
+                        Box::new(TcpHttpHeaderStream::new(secured, &cfg))
+                    }
+                    VlessTransport::HttpUpgrade { path, host } => {
+                        let hu_cfg = HttpUpgradeConfig {
+                            host: host.clone().unwrap_or_else(|| self.config.server.clone()),
+                            path: path.clone(),
+                            ..HttpUpgradeConfig::default()
+                        };
+                        Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
+                    }
+                    VlessTransport::Grpc { service_name, host } => {
+                        let h = host.as_deref().unwrap_or(&self.config.server);
+                        Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
+                    }
+                    VlessTransport::Xhttp { .. } => {
+                        return Err(ZurvanError::Protocol("invalid XHTTP transport".into()));
+                    }
                 };
-                Box::new(WsStream::connect(secured, &ws_cfg, &[]).await?)
-            }
-            VlessTransport::TcpHttp { path, host } => {
-                let cfg = TcpHttpHeaderConfig {
-                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
-                    path: path.clone(),
-                };
-                Box::new(TcpHttpHeaderStream::new(secured, &cfg))
-            }
-            VlessTransport::HttpUpgrade { path, host } => {
-                let hu_cfg = HttpUpgradeConfig {
-                    host: host.clone().unwrap_or_else(|| self.config.server.clone()),
-                    path: path.clone(),
-                    ..HttpUpgradeConfig::default()
-                };
-                Box::new(httpupgrade_connect(secured, &hu_cfg).await?)
-            }
-            VlessTransport::Grpc { service_name, host } => {
-                let h = host.as_deref().unwrap_or(&self.config.server);
-                Box::new(GrpcH2Stream::connect(secured, h, service_name).await?)
-            }
-            VlessTransport::Xhttp { path, host, mode } => {
-                let h = host.as_deref().unwrap_or(&self.config.server);
-                let pad = AdaptivePaddingProfile::default();
-                let xmode = XhttpMode::parse(mode.as_deref());
-                XhttpH2Stream::connect_mode(secured, h, path, xmode, &pad, None).await?
-            }
-        };
+                (stream, tls_bypass, t_tcp, t_tls)
+            };
 
         let transport_stream: BoxedStream = if let Some(enc_cfg) = &self.xray_enc {
             Box::new(XrayVlessEncStream::connect(transport_stream, enc_cfg).await?)
@@ -339,18 +445,23 @@ impl VlessOutbound {
 
     async fn dial_udp_inner(&self, meta: &SessionMeta) -> Result<BoxedPacketConn> {
         let (mut transport_stream, _, _, _, _) = self.dial_transport_inner().await?;
+        let fixed = (meta.destination.port != 0).then(|| meta.destination.clone());
         let req = VlessRequest {
             uuid: self.config.uuid,
             addons: VlessAddons::default(),
-            command: VlessCommand::Udp,
-            destination: Some(meta.destination.clone()),
+            command: if fixed.is_some() {
+                VlessCommand::Udp
+            } else {
+                VlessCommand::Mux
+            },
+            destination: fixed.clone(),
         };
         write_vless_request(&mut transport_stream, &req).await?;
         transport_stream.flush().await?;
         let vless_stream: BoxedStream = Box::new(VlessClientStream::new(transport_stream));
-        Ok(Box::new(VlessUdpPacketConn::new(
+        Ok(Box::new(super::datagram::Datagrams::client(
             vless_stream,
-            meta.destination.clone(),
+            fixed,
         )))
     }
 }
@@ -366,68 +477,6 @@ impl Outbound for VlessOutbound {
 
     fn dial_udp<'a>(&'a self, meta: &'a SessionMeta) -> BoxFuture<'a, Result<BoxedPacketConn>> {
         Box::pin(async move { self.dial_udp_inner(meta).await })
-    }
-}
-
-struct VlessUdpPacketConn {
-    reader: Mutex<ReadHalf<BoxedStream>>,
-    writer: Mutex<WriteHalf<BoxedStream>>,
-    destination: Address,
-}
-
-impl VlessUdpPacketConn {
-    fn new(stream: BoxedStream, destination: Address) -> Self {
-        let (r, w) = tokio::io::split(stream);
-        Self {
-            reader: Mutex::new(r),
-            writer: Mutex::new(w),
-            destination,
-        }
-    }
-}
-
-impl PacketConn for VlessUdpPacketConn {
-    fn recv_from<'a>(&'a self, buf: &'a mut [u8]) -> BoxFuture<'a, Result<(usize, Address)>> {
-        Box::pin(async move {
-            let mut r = self.reader.lock().await;
-            let mut len_buf = [0_u8; 2];
-            r.read_exact(&mut len_buf).await?;
-            let pkt_len = usize::from(u16::from_be_bytes(len_buf));
-            if pkt_len > buf.len() {
-                let mut tmp = vec![0_u8; pkt_len];
-                r.read_exact(&mut tmp).await?;
-                buf.copy_from_slice(&tmp[..buf.len()]);
-                return Ok((buf.len(), self.destination.clone()));
-            }
-            r.read_exact(&mut buf[..pkt_len]).await?;
-            Ok((pkt_len, self.destination.clone()))
-        })
-    }
-
-    fn send_to<'a>(&'a self, buf: &'a [u8], _target: &'a Address) -> BoxFuture<'a, Result<usize>> {
-        Box::pin(async move {
-            let len = u16::try_from(buf.len())
-                .map_err(|_| ZurvanError::Protocol("VLESS UDP packet exceeds 64 KiB".to_owned()))?;
-            let mut frame = Vec::with_capacity(2 + buf.len());
-            frame.extend_from_slice(&len.to_be_bytes());
-            frame.extend_from_slice(buf);
-            let mut w = self.writer.lock().await;
-            w.write_all(&frame).await?;
-            w.flush().await?;
-            Ok(buf.len())
-        })
-    }
-
-    fn local_addr(&self) -> Result<SocketAddr> {
-        Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
-    }
-
-    fn close(&self) -> BoxFuture<'_, Result<()>> {
-        Box::pin(async move {
-            let mut w = self.writer.lock().await;
-            let _ = w.shutdown().await;
-            Ok(())
-        })
     }
 }
 

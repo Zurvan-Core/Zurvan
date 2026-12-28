@@ -18,7 +18,7 @@
 
 ## Download Prebuilt Releases
 
-Download the archive for your platform from [GitHub Releases](https://github.com/ZethRise/Zurvan/releases) and verify its checksum:
+Download the archive for your platform from [GitHub Releases](https://github.com/Zurvan-Core/Zurvan/releases) and verify its checksum:
 
 ```bash
 sha256sum -c SHA256SUMS.txt --ignore-missing
@@ -38,7 +38,7 @@ sha256sum -c SHA256SUMS.txt --ignore-missing
 ## Build From Source
 
 ```bash
-git clone https://github.com/ZethRise/Zurvan.git
+git clone https://github.com/Zurvan-Core/Zurvan.git
 cd Zurvan
 
 # Full release binary (fat LTO, stripped, mimalloc allocator)

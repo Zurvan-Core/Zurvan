@@ -69,8 +69,70 @@ fn push_tls_query(tls: &TlsClientConfig, q: &mut Vec<String>, include_security: 
     }
 }
 
+fn write_xhttp_options(
+    value: &mut serde_json::Value,
+    padding: Option<crate::XhttpPadding>,
+    xmux: Option<&crate::XmuxSettings>,
+) {
+    use serde_json::json;
+
+    if let Some(padding) = padding {
+        value["xPaddingBytes"] = json!(padding);
+    }
+    if let Some(xmux) = xmux {
+        let mut settings = json!({});
+        for (name, limit) in [
+            ("maxConnections", xmux.max_connections),
+            ("maxConcurrency", xmux.max_concurrency),
+            ("cMaxReuseTimes", xmux.c_max_reuse_times),
+            ("hMaxRequestTimes", xmux.h_max_request_times),
+            ("hMaxReusableSecs", xmux.h_max_reusable_secs),
+        ] {
+            if let Some(limit) = limit {
+                settings[name] = json!(limit);
+            }
+        }
+        value["xmux"] = settings;
+    }
+}
+
+fn xhttp_download_settings(dl: &crate::schema::XhttpDownloadSettings) -> serde_json::Value {
+    use serde_json::json;
+    let mut endpoint = json!({
+        "network": "xhttp", "address": dl.server, "port": dl.server_port,
+        "xhttpSettings": {"host": dl.host, "path": dl.path, "mode": dl.mode}
+    });
+    if let Some(tls) = dl.tls.as_ref().filter(|t| t.enabled) {
+        if let Some(r) = tls.reality.as_ref().filter(|r| r.enabled) {
+            endpoint["security"] = json!("reality");
+            endpoint["realitySettings"] = json!({
+                "serverName": tls.server_name, "fingerprint": tls.fingerprint,
+                "publicKey": r.public_key, "shortId": r.short_id.as_ref().map(SecretString::expose)
+            });
+        } else {
+            endpoint["security"] = json!("tls");
+            endpoint["tlsSettings"] = json!({
+                "serverName": tls.server_name, "fingerprint": tls.fingerprint,
+                "alpn": tls.alpn, "allowInsecure": tls.insecure
+            });
+        }
+    }
+    write_xhttp_options(
+        &mut endpoint["xhttpSettings"],
+        dl.x_padding_bytes,
+        dl.xmux.as_ref(),
+    );
+    endpoint
+}
+
 fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
     match transport {
+        TransportConfig::XhttpPair { .. } => {}
+        TransportConfig::WorkerWs { path, host } => {
+            q.push("type=ws".to_owned());
+            q.push(format!("path={}", percent_encode(path)));
+            q.push(format!("host={}", percent_encode(host)));
+        }
         TransportConfig::Ws {
             path,
             host,
@@ -110,8 +172,12 @@ fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
             path,
             host,
             mode,
-            ..
+            download_settings,
+            sc_max_each_post_bytes,
+            x_padding_bytes,
+            xmux,
         } => {
+            use serde_json::json;
             q.push("type=xhttp".to_owned());
             if let Some(p) = path {
                 q.push(format!("path={}", percent_encode(p)));
@@ -121,6 +187,17 @@ fn push_transport_query(transport: &TransportConfig, q: &mut Vec<String>) {
             }
             if let Some(m) = mode {
                 q.push(format!("mode={}", percent_encode(m)));
+            }
+            let mut extra = json!({});
+            write_xhttp_options(&mut extra, *x_padding_bytes, xmux.as_ref());
+            if let Some(n) = sc_max_each_post_bytes {
+                extra["scMaxEachPostBytes"] = json!(n);
+            }
+            if let Some(dl) = download_settings {
+                extra["downloadSettings"] = xhttp_download_settings(dl);
+            }
+            if extra.as_object().is_some_and(|o| !o.is_empty()) {
+                q.push(format!("extra={}", percent_encode(&extra.to_string())));
             }
         }
         TransportConfig::TcpHttp { path, host } => {
@@ -239,7 +316,12 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (
             a,
-            Some(percent_decode(b).replace(['\r', '\n'], "").trim().to_owned()),
+            Some(
+                percent_decode(b)
+                    .replace(['\r', '\n'], "")
+                    .trim()
+                    .to_owned(),
+            ),
         ),
         None => (rest, None),
     };
@@ -329,32 +411,44 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
             server_name: params.get("sni").cloned(),
             alpn,
             fingerprint: params.get("fp").cloned(),
-            insecure: ["insecure", "allowinsecure", "allow_insecure", "skip-cert-verify"]
-                .iter()
-                .find_map(|k| params.get(*k))
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            insecure: [
+                "insecure",
+                "allowinsecure",
+                "allow_insecure",
+                "skip-cert-verify",
+            ]
+            .iter()
+            .find_map(|k| params.get(*k))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             ech: params.get("ech").is_some_and(|v| v == "1" || v == "true"),
             reality,
         })
     };
 
+    let xhttp = if matches!(
+        params.get("type").map(String::as_str),
+        Some("xhttp" | "splithttp")
+    ) {
+        let extra = params
+            .get("extra")
+            .map(|raw| {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|_| uri_err("invalid XHTTP extra"))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        Some(crate::compat::parse_xhttp_transport(
+            &extra,
+            params.get("path").cloned(),
+            params.get("host").cloned(),
+            params.get("mode").cloned(),
+        )?)
+    } else {
+        None
+    };
     let build_transport = || -> Option<TransportConfig> {
         match params.get("type").map(String::as_str) {
-            Some("xhttp" | "splithttp") => {
-                let extra_val = params
-                    .get("extra")
-                    .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-                let (sc_max, xmux, dl) =
-                    crate::compat::parse_xhttp_extra_value(extra_val.as_ref());
-                Some(TransportConfig::Xhttp {
-                    path: params.get("path").cloned(),
-                    host: params.get("host").cloned(),
-                    mode: params.get("mode").cloned(),
-                    sc_max_each_post_bytes: sc_max,
-                    xmux,
-                    download_settings: dl.map(Box::new),
-                })
-            }
+            Some("xhttp" | "splithttp") => xhttp,
             Some("ws") => Some(TransportConfig::Ws {
                 path: params.get("path").cloned(),
                 host: params.get("host").cloned(),
@@ -540,11 +634,7 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
             let local_address = params
                 .get("address")
                 .or_else(|| params.get("local_address"))
-                .map(|s| {
-                    s.split(',')
-                        .filter_map(|p| p.trim().parse().ok())
-                        .collect()
-                })
+                .map(|s| s.split(',').filter_map(|p| p.trim().parse().ok()).collect())
                 .unwrap_or_default();
             OutboundSettings::WireGuard {
                 server,
@@ -564,10 +654,7 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
         "hysteria" => OutboundSettings::Hysteria1 {
             server,
             server_port,
-            sni: params
-                .get("peer")
-                .or_else(|| params.get("sni"))
-                .cloned(),
+            sni: params.get("peer").or_else(|| params.get("sni")).cloned(),
             auth_str: params
                 .get("auth")
                 .cloned()
@@ -580,10 +667,15 @@ pub fn parse_share_uri(uri: &str) -> Result<OutboundConfig, ConfigError> {
                 .map(SecretString::new),
             up_mbps: params.get("upmbps").and_then(|v| v.parse().ok()),
             down_mbps: params.get("downmbps").and_then(|v| v.parse().ok()),
-            insecure: ["insecure", "allowinsecure", "allow_insecure", "skip-cert-verify"]
-                .iter()
-                .find_map(|k| params.get(*k))
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
+            insecure: [
+                "insecure",
+                "allowinsecure",
+                "allow_insecure",
+                "skip-cert-verify",
+            ]
+            .iter()
+            .find_map(|k| params.get(*k))
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         },
         "shadowtls" => OutboundSettings::ShadowTls {
             server,
@@ -766,18 +858,23 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
                 .filter(|s| !s.is_empty())
         })
         .map(str::to_owned);
-    let insecure = ["allowInsecure", "allow_insecure", "insecure", "skip-cert-verify"]
-        .iter()
-        .find_map(|k| v.get(*k))
-        .is_some_and(|val| match val {
-            serde_json::Value::Bool(b) => *b,
-            serde_json::Value::Number(n) => n.as_u64() == Some(1),
-            serde_json::Value::String(s) => {
-                let s = s.trim();
-                s == "1" || s.eq_ignore_ascii_case("true")
-            }
-            _ => false,
-        });
+    let insecure = [
+        "allowInsecure",
+        "allow_insecure",
+        "insecure",
+        "skip-cert-verify",
+    ]
+    .iter()
+    .find_map(|k| v.get(*k))
+    .is_some_and(|val| match val {
+        serde_json::Value::Bool(b) => *b,
+        serde_json::Value::Number(n) => n.as_u64() == Some(1),
+        serde_json::Value::String(s) => {
+            let s = s.trim();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        }
+        _ => false,
+    });
     let tls = tls_enabled.then_some(TlsClientConfig {
         enabled: true,
         server_name: sni,
@@ -829,6 +926,7 @@ fn parse_vmess_uri(b64_payload: &str) -> Result<OutboundConfig, ConfigError> {
             host,
             mode: None,
             sc_max_each_post_bytes: None,
+            x_padding_bytes: None,
             xmux: None,
             download_settings: None,
         }),
@@ -1114,15 +1212,16 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
         } => {
             let hp = format_host_port(server, *server_port);
             let auth = match (username, password) {
-                (Some(u), Some(p)) => format!(
-                    "{}:{}@",
-                    percent_encode(u),
-                    percent_encode(p.expose())
-                ),
+                (Some(u), Some(p)) => {
+                    format!("{}:{}@", percent_encode(u), percent_encode(p.expose()))
+                }
                 (Some(u), None) => format!("{}@", percent_encode(u)),
                 _ => String::new(),
             };
-            Ok(format!("socks5://{auth}{hp}#{}", percent_encode(&outbound.tag)))
+            Ok(format!(
+                "socks5://{auth}{hp}#{}",
+                percent_encode(&outbound.tag)
+            ))
         }
         OutboundSettings::Http {
             server,
@@ -1138,11 +1237,9 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
             };
             let hp = format_host_port(server, *server_port);
             let auth = match (username, password) {
-                (Some(u), Some(p)) => format!(
-                    "{}:{}@",
-                    percent_encode(u),
-                    percent_encode(p.expose())
-                ),
+                (Some(u), Some(p)) => {
+                    format!("{}:{}@", percent_encode(u), percent_encode(p.expose()))
+                }
                 (Some(u), None) => format!("{}@", percent_encode(u)),
                 _ => String::new(),
             };
@@ -1292,7 +1389,10 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
         } => {
             let mut q = Vec::new();
             if let Some(pk) = private_key {
-                q.push(format!("pk={}", URL_SAFE_NO_PAD.encode(pk.expose().as_bytes())));
+                q.push(format!(
+                    "pk={}",
+                    URL_SAFE_NO_PAD.encode(pk.expose().as_bytes())
+                ));
             }
             if let Some(path) = private_key_path {
                 q.push(format!("private_key_path={}", percent_encode(path)));
@@ -1359,7 +1459,10 @@ pub fn to_share_uri(outbound: &OutboundConfig) -> Result<String, ConfigError> {
                 q.push(format!("pubkey={}", percent_encode(pk)));
             }
             if !resolvers.is_empty() {
-                q.push(format!("resolvers={}", percent_encode(&resolvers.join(","))));
+                q.push(format!(
+                    "resolvers={}",
+                    percent_encode(&resolvers.join(","))
+                ));
             }
             if let Some(rt) = record_type {
                 q.push(format!("record-type={}", percent_encode(rt)));
@@ -1457,7 +1560,12 @@ pub fn parse_dnst_uri_chain(uri: &str) -> Result<Vec<OutboundConfig>, ConfigErro
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (
             a,
-            Some(percent_decode(b).replace(['\r', '\n'], "").trim().to_owned()),
+            Some(
+                percent_decode(b)
+                    .replace(['\r', '\n'], "")
+                    .trim()
+                    .to_owned(),
+            ),
         ),
         None => (rest, None),
     };
@@ -1637,7 +1745,12 @@ fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
     let (before_frag, frag) = match rest.split_once('#') {
         Some((a, b)) => (
             a,
-            Some(percent_decode(b).replace(['\r', '\n'], "").trim().to_owned()),
+            Some(
+                percent_decode(b)
+                    .replace(['\r', '\n'], "")
+                    .trim()
+                    .to_owned(),
+            ),
         ),
         None => (rest, None),
     };
@@ -1745,9 +1858,7 @@ fn parse_tailscale_uri(rest: &str) -> OutboundConfig {
                 .is_none_or(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             udp_timeout_secs: params.get("udp_timeout").and_then(|v| v.parse().ok()),
             derp_url,
-            derp_only: bool_param("derp_only")
-                || bool_param("derp-only")
-                || bool_param("derp"),
+            derp_only: bool_param("derp_only") || bool_param("derp-only") || bool_param("derp"),
         },
     }
 }

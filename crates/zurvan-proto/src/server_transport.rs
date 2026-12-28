@@ -5,14 +5,16 @@ use std::task::{Context, Poll};
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use zurvan_common::{BoxedStream, ProxyStream, Result, ZurvanError};
-use zurvan_transport::{
-    WsConfig, WsStream, decode_grpc_gun_frame, encode_grpc_gun_frame,
-};
+use zurvan_transport::{WsConfig, WsStream, decode_grpc_gun_frame, encode_grpc_gun_frame};
 
 #[derive(Debug, Clone, Default)]
 pub enum ServerTransport {
     #[default]
     Raw,
+    WorkerWebSocket {
+        path: String,
+        key: zurvan_crypto::SecretKey<64>,
+    },
     WebSocket {
         path: String,
     },
@@ -255,6 +257,9 @@ pub async fn accept_server_transport_with_xhttp_registry(
 ) -> Result<BoxedStream> {
     match transport {
         ServerTransport::Raw => Ok(stream),
+        ServerTransport::WorkerWebSocket { path, key } => {
+            Ok(Box::new(WsStream::accept_worker(stream, path, key).await?))
+        }
         ServerTransport::WebSocket { path } => {
             let ws_cfg = WsConfig {
                 path: path.clone(),
@@ -296,7 +301,8 @@ pub async fn accept_server_transport_with_xhttp_registry(
                     let n = name.trim();
                     let v = val.trim();
                     if n.eq_ignore_ascii_case("connection")
-                        && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+                        && v.split(',')
+                            .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
                     {
                         has_upgrade_conn = true;
                     } else if n.eq_ignore_ascii_case("upgrade")

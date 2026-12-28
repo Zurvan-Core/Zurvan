@@ -165,7 +165,10 @@ async fn engine_wires_policy_balancer_reverse_and_extended_dns() {
     let engine = ZurvanEngine::start(cfg, tracker, false).await.unwrap();
     let snap = engine.snapshot();
     assert_eq!(snap.relay_config.idle_timeout, Duration::from_secs(77));
-    assert_eq!(snap.relay_config.half_close_timeout, Duration::from_secs(12));
+    assert_eq!(
+        snap.relay_config.half_close_timeout,
+        Duration::from_secs(12)
+    );
     assert!(snap.outbounds.get("bal").is_some());
 }
 
@@ -174,16 +177,9 @@ async fn tun_stack_negotiates_sack_permitted_and_emits_sack_blocks() {
     let (stack, mut ch) = zurvan_tun::TunNetStack::new(zurvan_tun::TunStackConfig::default());
     let src: SocketAddr = "172.19.0.1:41000".parse().unwrap();
     let dst: SocketAddr = "93.184.216.34:443".parse().unwrap();
-    let syn = zurvan_tun::build_tcp_packet(
-        src,
-        dst,
-        1000,
-        0,
-        zurvan_tun::tcp_flags::SYN,
-        65_535,
-        &[],
-    )
-    .unwrap();
+    let syn =
+        zurvan_tun::build_tcp_packet(src, dst, 1000, 0, zurvan_tun::tcp_flags::SYN, 65_535, &[])
+            .unwrap();
     stack.ingest_packet(&syn).unwrap();
     let syn_ack = ch.egress_packets.recv().await.unwrap();
     let parsed = zurvan_tun::parse_ip_packet(&syn_ack).unwrap();
@@ -223,7 +219,7 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
         while let Ok((mut s, _)) = echo_listener.accept().await {
             tokio::spawn(async move {
                 let mut buf = [0_u8; 64];
-                if let Ok(n) = s.read(&mut buf).await
+                while let Ok(n) = s.read(&mut buf).await
                     && n > 0
                 {
                     let _ = s.write_all(&buf[..n]).await;
@@ -250,9 +246,7 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
             settings: InboundSettings::Vless {
                 users: vec![zurvan_config::VlessUser {
                     name: Some("seed".to_owned()),
-                    uuid: zurvan_config::SecretString::new(
-                        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
-                    ),
+                    uuid: zurvan_config::SecretString::new("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
                     flow: None,
                 }],
                 tls: None,
@@ -276,13 +270,15 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     cfg.route.final_outbound = Some("direct".to_owned());
 
     let tracker = ConnectionTracker::new(TrackerConfig::default());
-    let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
+    let engine = Arc::new(
+        ZurvanEngine::start(cfg, Arc::clone(&tracker), true)
+            .await
+            .unwrap(),
+    );
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let uuid_str = "11111111-2222-3333-4444-555555555555";
-    engine
-        .add_live_user("vless-in", "alice", uuid_str)
-        .unwrap();
+    engine.add_live_user("vless-in", "alice", uuid_str).unwrap();
 
     let ob = VlessOutbound::new(VlessOutboundConfig {
         tag: "vless-out".to_owned(),
@@ -308,7 +304,14 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     let mut reply = [0_u8; 13];
     stream.read_exact(&mut reply).await.unwrap();
     assert_eq!(&reply, b"hello-didvan!");
-    drop(stream);
+    let id = tracker.list_sessions()[0].meta.id;
+    assert!(tracker.kill_session(id));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .is_err()
+    );
 
     tokio::time::sleep(Duration::from_millis(50)).await;
     let stats = engine.query_user_stats(true);
@@ -316,7 +319,17 @@ async fn live_user_hot_add_billing_and_removal_on_vless_inbound() {
     assert!(alice.1 >= 13, "expected uplink >= 13, got {}", alice.1);
     assert!(alice.2 >= 13, "expected downlink >= 13, got {}", alice.2);
 
+    let mut second = ob.dial_tcp(&meta).await.unwrap();
+    second.write_all(b"hello-didvan!").await.unwrap();
+    second.flush().await.unwrap();
+    second.read_exact(&mut reply).await.unwrap();
     assert!(engine.remove_live_user("alice"));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), second.read_exact(&mut reply))
+            .await
+            .unwrap()
+            .is_err()
+    );
     let mut blocked = ob.dial_tcp(&meta).await.unwrap();
     let _ = blocked.write_all(b"should-fail").await;
     let mut r = [0_u8; 4];
@@ -390,9 +403,7 @@ async fn live_user_hot_add_billing_and_removal_on_ss2022_inbound() {
     let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    engine
-        .add_live_user("ss2022-in", "bob", bob_psk)
-        .unwrap();
+    engine.add_live_user("ss2022-in", "bob", bob_psk).unwrap();
 
     let ob = ShadowsocksOutbound::new(ShadowsocksOutboundConfig {
         tag: "ss2022-out".to_owned(),
@@ -604,11 +615,19 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
     let engine = Arc::new(ZurvanEngine::start(cfg, tracker, true).await.unwrap());
     tokio::time::sleep(Duration::from_millis(60)).await;
 
-    engine.add_live_user("mieru-in", "dave", "dave-secret").unwrap();
-    engine.add_live_user("socks-in", "eve", "eve-secret").unwrap();
+    engine
+        .add_live_user("mieru-in", "dave", "dave-secret")
+        .unwrap();
+    engine
+        .add_live_user("socks-in", "eve", "eve-secret")
+        .unwrap();
     engine.add_live_user("hy2-in", "frank", "frank-pw").unwrap();
     engine
-        .add_live_user("tuic-in", "grace", "22222222-3333-4444-5555-666666666666:grace-pw")
+        .add_live_user(
+            "tuic-in",
+            "grace",
+            "22222222-3333-4444-5555-666666666666:grace-pw",
+        )
         .unwrap();
 
     let meta = SessionMeta::new(
@@ -669,8 +688,8 @@ async fn live_multi_user_hot_add_and_removal_on_mieru_and_socks5_and_quic_inboun
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn vless_server_decryption_mlkem768x25519plus_ws_and_inbound_sockopt_fallbacks() {
-    use std::sync::Arc;
     use base64::Engine as _;
+    use std::sync::Arc;
     use zurvan_common::{Network, Outbound, SessionMeta};
     use zurvan_config::{
         InboundConfig, InboundFallbackConfig, InboundSettings, InboundSockoptConfig, SecretString,
@@ -699,7 +718,8 @@ async fn vless_server_decryption_mlkem768x25519plus_ws_and_inbound_sockopt_fallb
     drop(probe);
 
     let kp = zurvan_crypto::X25519Keypair::generate();
-    let priv_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.secret_key().as_bytes());
+    let priv_b64 =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.secret_key().as_bytes());
     let pub_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(kp.public_bytes());
     let dec_spec = format!("mlkem768x25519plus.xorpub.600s.{priv_b64}");
     let enc_spec = format!("mlkem768x25519plus.xorpub.0rtt.{pub_b64}");
@@ -734,7 +754,8 @@ final = "direct"
 "#
     );
     let parsed_cfg =
-        zurvan_config::load_from_str(&toml_sample, Some(zurvan_config::ConfigFormat::Toml)).unwrap();
+        zurvan_config::load_from_str(&toml_sample, Some(zurvan_config::ConfigFormat::Toml))
+            .unwrap();
     assert!(parsed_cfg.inbounds[0].sockopt.is_some());
     assert_eq!(parsed_cfg.inbounds[0].fallbacks.len(), 1);
 

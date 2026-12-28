@@ -23,7 +23,8 @@ edition = "2024"
 rust-version = "1.90"
 license = "AGPL-3.0-only"
 authors = ["Zurvan Contributors"]
-repository = "https://github.com/zurvan-proxy/zurvan"
+documentation = "https://github.com/Zurvan-Core/Zurvan/tree/master/docs"
+repository = "https://github.com/Zurvan-Core/Zurvan"
 
 [workspace.dependencies]
 zurvan-common = { path = "crates/zurvan-common" }

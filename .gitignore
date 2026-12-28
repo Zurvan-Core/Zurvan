@@ -4,9 +4,16 @@
 .DS_Store
 .idea/
 .vscode/
-Cargo.lock
 
 PLAN.md
 AGENTS.md
 
 logo/tools/
+
+.env
+.env.*
+!.env.example
+*.ledger*
+*.sqlite*
+*.pem
+*.key

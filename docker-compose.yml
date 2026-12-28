@@ -1,0 +1,22 @@
+services:
+  core:
+    image: ghcr.io/zurvan-core/zurvan:rustops
+    pull_policy: always
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:19090:9090"
+      - "127.0.0.1:18443:18443"
+    environment:
+      DIDVAN_ZURVAN_TOKEN: "${DIDVAN_ZURVAN_TOKEN:?required}"
+      ZURVAN_WORKER_TOKEN: "${ZURVAN_WORKER_TOKEN:-}"
+      ZURVAN_STACK_API: "1"
+      ZURVAN_LEDGER: /data/core.ledger
+    volumes:
+      - core_data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9090/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+volumes:
+  core_data:

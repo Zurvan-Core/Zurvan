@@ -293,6 +293,7 @@ impl TrojanOutbound {
                 server_name,
                 public_key_b64,
                 short_id_hex,
+                ..
             } => {
                 let decoded = URL_SAFE_NO_PAD
                     .decode(public_key_b64.trim())
@@ -330,10 +331,7 @@ impl TrojanOutbound {
     }
 
     #[must_use]
-    pub fn with_dialer(
-        mut self,
-        dialer: std::sync::Arc<dyn zurvan_common::Dialer>,
-    ) -> Self {
+    pub fn with_dialer(mut self, dialer: std::sync::Arc<dyn zurvan_common::Dialer>) -> Self {
         self.dialer = Some(dialer);
         self
     }
