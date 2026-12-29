@@ -4,6 +4,19 @@
 
 [English](README.md)
 
+<p align="center">
+  <a href="https://zurvan-core.github.io/fa/docs/core/overview"><img src="docs/images/zurvan-banner.png" alt="Zurvan" width="640"></a>
+</p>
+
+<p align="center">
+  <a href="https://zurvan-core.github.io/docs/core/overview">Documentation</a> ·
+  <a href="https://zurvan-core.github.io/fa/docs/core/overview">مستندات فارسی</a> ·
+  <a href="https://zurvan-core.github.io/docs/introduction/quick-start">Build guide</a> ·
+  <a href="https://github.com/Zurvan-Core/thehole-tunnel">TheHole Tunnel</a>
+</p>
+
+برای [مدیریت ناوگان](https://zurvan-core.github.io/fa/docs/core/fleet-and-agent) از نسخهٔ هماهنگ دیدوان و Zurvan در شاخهٔ `master` استفاده کنید. آرشیو ۰٫۱٫۱ پیش از ادغام این امکانات منتشر شده است.
+
 ## معرفی
 
 **`Zurvan`** یک هسته پراکسی چندپلتفرمی و memory-safe نوشته‌شده با **Rust (Edition 2024)** است که به عنوان لایه اجرایی (Data Plane) پنل [**دیدوان (Didvan)**](https://github.com/Zurvan-Core/Didvan) کار می‌کند. این هسته موتور رله با تخصیص حافظه صفر، شتاب‌دهنده‌های کرنل لینوکس (`splice`، `kTLS`، `io_uring`)، مجموعه قوانین `mmap`‌شده `.zrs`، دفتر کل ضدکرش SQLite (`ZURVAN_LEDGER`)، ورکر ایزوله XTLS **REALITY** و hot-reload بدون توقف با `arc-swap` را یکجا فراهم می‌کند.
@@ -38,7 +51,7 @@ flowchart LR
 
 ## Split-IP در ساخت توسعه
 
-در [مرجع XHTTP روی HTTP/2](docs/transports-tls.md#split-xhttp-over-http2) نمونهٔ TOML و معادل گزینه‌های XMUX و پدینگ در Xray JSON آمده است. تنظیم مستقل هویت و مسیر دو نود در ساخت محلی آزمایش شده است. پیش از فعال‌سازی، [مراحل ارتقای هماهنگ](RELEASE.md#unreleased-split-ip) را بررسی کنید.
+در [مرجع XHTTP روی HTTP/2](docs/transports-tls.md#split-xhttp-over-http2) نمونهٔ TOML و معادل گزینه‌های XMUX و پدینگ در Xray JSON آمده است. تنظیم مستقل هویت و مسیر دو نود در ساخت محلی آزمایش شده است. پیش از فعال‌سازی، [مراحل ارتقای هماهنگ](RELEASE.md#zurvan-managed-build-preview) را بررسی کنید.
 
 ## پشتیبانی چندپلتفرمی
 
