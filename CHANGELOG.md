@@ -2,6 +2,15 @@
 
 All notable changes to Zurvan are documented in this file.
 
+## [0.1.2] - 2027-01-02
+
+Stability, security hardening, DNS tunnel performance, and interoperability fixes across PRs #4–#12:
+
+- **REALITY & `.zrs` Rule-Sets (PR #4 by @Hajiyor):** Fixed v0.1.1 traffic blackout caused by missing/legacy `.zrs` rule-sets and strict REALITY version checks.
+- **Circuit Breaker, Ed25519 REALITY & Flush Fixes (PR #5 by @Hajiyor):** Prevented UDP/SOCKS5 destination errors from tripping the shared TCP circuit breaker, allowed Ed25519 for `fp=chrome` REALITY clients, and fixed buffered WebSocket/VLESS stream flushing.
+- **DNS Tunnel Backend & Performance (PRs #11 & #12 by @Hajiyor):** Added `target_addr` backend routing, stateful Iodine, piggyback notify, KCP no-drop queue, larger mux/KCP buffers with bounded backpressure, and loopback `target_addr` routing past private-block rules.
+- **14-Crate Security & Bug Hardening:** Resolved 57 bugs/security issues across all 14 crates, cleared Clippy/fmt warnings, and expanded CI workflow checks across Linux/Windows/macOS.
+
 ## [0.1.1] - 2026-12-22
 
 Core hardening, protocol/transport audit remediation, zero-copy VLESS/splice performance and memory optimizations, community fixes, and AGPL-3.0 documentation updates:

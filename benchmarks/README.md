@@ -1,4 +1,4 @@
-# Zurvan Benchmarks & Verification (`v0.1.1`)
+# Zurvan Benchmarks & Verification (`v0.1.2`)
 
 Reproducible Criterion micro-benchmarks and hardware-independent runtime invariants.
 

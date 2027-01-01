@@ -54,7 +54,7 @@ impl Default for SshOutboundConfig {
             host_key: Vec::new(),
             host_key_algorithms: Vec::new(),
             insecure_ignore_host_key: false,
-            client_version: "SSH-2.0-Zurvan_0.1.1".to_owned(),
+            client_version: "SSH-2.0-Zurvan_0.1.2".to_owned(),
             keepalive_interval: Some(Duration::from_secs(30)),
             keepalive_max: 3,
             connect_timeout: Duration::from_secs(10),

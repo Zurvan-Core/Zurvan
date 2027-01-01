@@ -64,7 +64,7 @@ Reloading via `SIGHUP`, `POST /api/v1/reload`, or `zurvan_reload()` parses and v
 
 ## Verified Runtime Invariants & Footprint
 
-| Metric | Zurvan `0.1.1` (Rust) | Xray `26.12.1` (Go) | sing-box `1.14.7` (Go) |
+| Metric | Zurvan `0.1.2` (Rust) | Xray `26.12.1` (Go) | sing-box `1.14.7` (Go) |
 | :--- | ---: | ---: | ---: |
 | **Release binary size** | **12.28 MiB** | 34.44 MiB (2.8×) | 78.09 MiB (6.4×) |
 | **Idle memory (RSS)** | **10.94 MiB** | 41.35 MiB (3.8×) | 85.24 MiB (7.8×) |
