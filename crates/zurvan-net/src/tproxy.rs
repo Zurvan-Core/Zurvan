@@ -566,7 +566,8 @@ pub async fn recv_tproxy_udp(
                     let min_len = unsafe {
                         libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in>() as u32) as usize
                     };
-                    if hdr.cmsg_len >= min_len {
+                    #[allow(clippy::unnecessary_cast)]
+                    if (hdr.cmsg_len as usize) >= min_len {
                         let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in>();
                         let sin = unsafe { std::ptr::read_unaligned(data) };
                         let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
@@ -579,7 +580,8 @@ pub async fn recv_tproxy_udp(
                     let min_len = unsafe {
                         libc::CMSG_LEN(std::mem::size_of::<libc::sockaddr_in6>() as u32) as usize
                     };
-                    if hdr.cmsg_len >= min_len {
+                    #[allow(clippy::unnecessary_cast)]
+                    if (hdr.cmsg_len as usize) >= min_len {
                         let data = unsafe { libc::CMSG_DATA(cmsg) }.cast::<libc::sockaddr_in6>();
                         let sin6 = unsafe { std::ptr::read_unaligned(data) };
                         let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
